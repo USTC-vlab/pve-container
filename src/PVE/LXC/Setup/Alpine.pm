@@ -15,7 +15,7 @@ use base qw(PVE::LXC::Setup::Base);
 sub new {
     my ($class, $conf, $rootdir) = @_;
 
-    my $version = PVE::Tools::file_read_firstline("$rootdir/etc/alpine-release");
+    my $version = $class->ct_file_read_firstline_in_root($rootdir, '/etc/alpine-release');
 
     my $self = { conf => $conf, rootdir => $rootdir, version => $version };
     $conf->{ostype} = "alpine";
@@ -91,7 +91,7 @@ sub setup_network {
 
         my $netstring = $value;
         # check for dhcp6:
-        my $d = PVE::LXC::Config->parse_lxc_network($netstring);
+        my $d = PVE::LXC::Config->parse_lxc_network($netstring, 1);
         if (defined($d->{ip6}) && ($d->{ip6} eq 'dhcp' || $d->{ip6} eq 'auto')) {
             $d->{ip6} = 'manual';
             $netstring = PVE::LXC::Config->print_lxc_network($d);

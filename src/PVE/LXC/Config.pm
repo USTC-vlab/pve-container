@@ -9,6 +9,7 @@ use PVE::AbstractConfig;
 use PVE::Cluster qw(cfs_register_file);
 use PVE::DataCenterConfig;
 use PVE::GuestHelpers;
+use PVE::GuestIdentity;
 use PVE::INotify;
 use PVE::JSONSchema qw(get_standard_option);
 use PVE::Network::SDN::Vnets;
@@ -58,6 +59,12 @@ sub cfs_config_path {
 
     $node = $nodename if !$node;
     return "nodes/$node/lxc/$vmid.conf";
+}
+
+sub __identity_enabled {
+    my ($class) = @_;
+
+    return 1;
 }
 
 sub mountpoint_backup_enabled {
@@ -505,6 +512,16 @@ my $features_desc = {
     },
 };
 
+my $meta_info_fmt = {
+    ctime => {
+        type => 'integer',
+        description => "The guest creation timestamp as UNIX epoch time",
+        minimum => 0,
+        optional => 1,
+    },
+    PVE::GuestIdentity::meta_format_properties()->%*,
+};
+
 my $confdesc = {
     lock => {
         optional => 1,
@@ -716,6 +733,13 @@ my $confdesc = {
         description =>
             "Try to be more verbose. For now this only enables debug log-level on start.",
         default => 0,
+    },
+    meta => {
+        optional => 1,
+        type => 'string',
+        format => $meta_info_fmt,
+        description =>
+            "Read-only meta-information about this container, for example its creation time.",
     },
 };
 
@@ -1263,6 +1287,8 @@ sub write_pct_config {
             my $value = $conf->{$key};
             die "detected invalid newline or carriage return inside property '$key'\n"
                 if $value =~ m/[\r\n]/;
+            # pmxcfs reads single properties as C strings and would see a shorter value
+            die "detected invalid null character inside property '$key'\n" if $value =~ m/\0/;
             $raw .= "$key: $value\n";
         }
 
@@ -1310,6 +1336,7 @@ sub queue_pct_config_changes {
     my $storage_cfg = PVE::Storage::config();
 
     foreach my $opt (@$revert) {
+        die "unable to revert read-only option: '$opt'\n" if $opt eq 'meta';
         delete $conf->{pending}->{$opt};
         $class->remove_from_pending_delete($conf, $opt); # also remove from deletion queue
     }
@@ -1318,6 +1345,7 @@ sub queue_pct_config_changes {
     my $modified = {}; # record modified options
 
     foreach my $opt (@$delete) {
+        die "unable to delete read-only option: '$opt'\n" if $opt eq 'meta';
         if (!defined($conf->{$opt}) && !defined($conf->{pending}->{$opt})) {
             warn "cannot delete '$opt' - not set in current configuration!\n";
             next;
@@ -1358,7 +1386,7 @@ sub queue_pct_config_changes {
             $value = PVE::LXC::verify_nameserver_list($value);
         } elsif ($opt eq 'searchdomain') {
             $value = PVE::LXC::verify_searchdomain_list($value);
-        } elsif ($opt eq 'unprivileged') {
+        } elsif ($opt eq 'unprivileged' || $opt eq 'meta') {
             die "unable to modify read-only option: '$opt'\n";
         } elsif ($opt eq 'tags') {
             $value = PVE::GuestHelpers::get_unique_tags($value);
@@ -1413,6 +1441,7 @@ sub update_pct_config {
     return $errors;
 }
 
+# FIXME: MAJOR VERSION: use JSONSchema::check_prop() on the returned value to check 'pattern', etc.
 sub check_type {
     my ($class, $key, $value) = @_;
 
@@ -1454,12 +1483,20 @@ sub json_config_properties {
     my ($class, $prop) = @_;
 
     foreach my $opt (keys %$confdesc) {
-        next if $opt eq 'parent' || $opt eq 'snaptime';
+        # 'meta' is read-only
+        next if $opt eq 'parent' || $opt eq 'snaptime' || $opt eq 'meta';
         next if $prop->{$opt};
         $prop->{$opt} = $confdesc->{$opt};
     }
 
     return $prop;
+}
+
+# Returns the 'meta' property string for a newly created container.
+sub new_meta_info_string {
+    my ($class) = @_;
+
+    return PVE::JSONSchema::print_property_string({ ctime => int(time()) }, $meta_info_fmt);
 }
 
 my $parse_ct_mountpoint_full = sub {
@@ -1579,19 +1616,40 @@ sub print_lxc_network {
 }
 
 sub parse_lxc_network {
-    my ($class, $data) = @_;
+    my ($class, $data, $disable_mac_autogen) = @_;
 
     return {} if !$data;
 
     my $res = PVE::JSONSchema::parse_property_string($netconf_desc, $data);
 
     $res->{type} = 'veth';
-    if (!$res->{hwaddr}) {
+    if (!$res->{hwaddr} && !$disable_mac_autogen) {
         my $dc = PVE::Cluster::cfs_read_file('datacenter.cfg');
         $res->{hwaddr} = PVE::Tools::random_ether_addr($dc->{mac_prefix});
     }
 
     return $res;
+}
+
+# Returns whether a MAC address was added to a network device.
+sub add_missing_hwaddrs {
+    my ($class, $conf) = @_;
+
+    local $@;
+    my $added;
+    for my $opt (sort keys %$conf) {
+        next if $opt !~ m/^net\d+$/;
+        # a device that does not parse fails where it gets used, so keep it as it is
+        my $net = eval { $class->parse_lxc_network($conf->{$opt}, 1) } or next;
+        next if !%$net || $net->{hwaddr};
+
+        my $dc = PVE::Cluster::cfs_read_file('datacenter.cfg');
+        $net->{hwaddr} = PVE::Tools::random_ether_addr($dc->{mac_prefix});
+        $conf->{$opt} = $class->print_lxc_network($net);
+        $added = 1;
+    }
+
+    return $added;
 }
 
 sub parse_features {
@@ -1652,6 +1710,8 @@ my $LXC_FASTPLUG_OPTIONS = {
 
 sub vmconfig_hotplug_pending {
     my ($class, $vmid, $conf, $storecfg, $selection, $errors) = @_;
+
+    $class->drop_pending_meta($conf);
 
     my $pid = PVE::LXC::find_lxc_pid($vmid);
     my $rootdir = "/proc/$pid/root";
@@ -1778,6 +1838,8 @@ sub vmconfig_hotplug_pending {
 
 sub vmconfig_apply_pending {
     my ($class, $vmid, $conf, $storecfg, $selection, $errors) = @_;
+
+    $class->drop_pending_meta($conf);
 
     my $add_apply_error = sub {
         my ($opt, $msg) = @_;
@@ -2211,6 +2273,16 @@ sub foreach_passthrough_device {
 
         $func->($key, $device, @param);
     }
+}
+
+# Whether a migration of the container needs a target node that keeps guest identities: it has one
+# stored, or it runs and has pending changes, which stopping it for the migration applies with a
+# config write that assigns one.
+sub migration_needs_identity_support {
+    my ($class, $vmid, $conf, $running) = @_;
+
+    return 1 if $running && scalar(keys(($conf->{pending} // {})->%*));
+    return $class->has_stored_identity($vmid);
 }
 
 1;

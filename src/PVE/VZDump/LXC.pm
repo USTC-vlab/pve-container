@@ -9,6 +9,7 @@ use POSIX qw(strftime);
 
 use PVE::Cluster qw(cfs_read_file);
 use PVE::GuestHelpers;
+use PVE::GuestIdentity;
 use PVE::INotify;
 use PVE::LXC::Config;
 use PVE::LXC::Namespaces;
@@ -210,7 +211,9 @@ sub prepare {
         foreach my $disk (@$disks) {
             $disk->{dir} = "/proc/$pid/root$disk->{mp}";
         }
-        $task->{snapdir} = $task->{tmpdir};
+        # We create a `/etc/vzdump` directory in tmpdir. The container's contents should
+        # not interfere with it. Put the contents inside a separate subdir.
+        $task->{snapdir} = $task->{tmpdir} . '/contents';
     } else {
         unlock_vm($self, $vmid);
         die "unknown mode '$mode'\n"; # should not happen
@@ -430,6 +433,12 @@ sub archive {
         $info->{'firewall-config'} = PVE::Tools::file_get_contents($firewall_file)
             if -e $firewall_file;
         $info->{'bandwidth-limit'} = $opts->{bwlimit} * 1024 if $opts->{bwlimit};
+        # the uid from the config that the provider gets, so that both name the same one
+        my $identity = PVE::GuestIdentity::parse_identity_from_raw_config($guest_config);
+        $info->{'guest-uid'} = $identity->{uid} if $identity;
+        $info->{'guest-rtime'} = $identity->{rtime} if $identity && defined($identity->{rtime});
+        my $cluster_id = PVE::Cluster::get_cluster_id();
+        $info->{'cluster-id'} = $cluster_id if defined($cluster_id);
 
         $backup_provider->backup_container_prepare($vmid, $info);
 

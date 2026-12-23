@@ -6,7 +6,6 @@ use warnings;
 use Fcntl qw(F_GETFD F_SETFD FD_CLOEXEC);
 use IO::Socket::UNIX;
 use Socket qw(SOCK_STREAM);
-use Time::HiRes qw(usleep);
 use JSON;
 use File::Temp qw(tempdir);
 
@@ -17,8 +16,10 @@ use PVE::Exception qw(raise raise_param_exc raise_perm_exc);
 use PVE::Firewall;
 use PVE::GuestHelpers;
 use PVE::GuestID;
+use PVE::GuestIdentity;
 use PVE::INotify;
 use PVE::JSONSchema qw(get_standard_option);
+use PVE::RESTEnvironment;
 use PVE::RESTHandler;
 use PVE::RPCEnvironment;
 use PVE::RRD;
@@ -120,6 +121,11 @@ my sub assert_not_restore_from_external {
 
     die "refusing to restore privileged container backup from external source\n";
 }
+
+my $allow_identity_mismatch_option =
+    get_standard_option('pve-guest-allow-identity-mismatch', { requires => 'restore' });
+$allow_identity_mismatch_option->{description} .= " A restore from standard input over a container"
+    . " that has a uid always needs this option, as the backup cannot be checked beforehand.";
 
 my $check_storage_access_migrate = sub {
     my ($rpcenv, $authuser, $storecfg, $storage, $node) = @_;
@@ -257,9 +263,11 @@ __PACKAGE__->register_method({
             unique => {
                 optional => 1,
                 type => 'boolean',
-                description => "Assign a unique random ethernet address.",
+                description => "Assign a unique random ethernet address and do not adopt"
+                    . " the guest uid of the backup.",
                 requires => 'restore',
             },
+            'allow-identity-mismatch' => $allow_identity_mismatch_option,
             pool => {
                 optional => 1,
                 type => 'string',
@@ -322,12 +330,14 @@ __PACKAGE__->register_method({
         my $unprivileged = extract_param($param, 'unprivileged');
         my $restore = extract_param($param, 'restore');
         my $unique = extract_param($param, 'unique');
+        my $allow_identity_mismatch = extract_param($param, 'allow-identity-mismatch');
 
         $param->{cpuunits} = PVE::CGroup::clamp_cpu_shares($param->{cpuunits})
             if defined($param->{cpuunits}); # clamp value depending on cgroup version
 
-        # used to skip firewall config restore if user lacks permission
-        my $skip_fw_config_restore = 0;
+        # whether the permissions only allow overwriting the existing container, without its
+        # firewall config
+        my $overwrite_only = 0;
 
         if ($restore) {
             # fixme: limit allowed parameters
@@ -379,7 +389,7 @@ __PACKAGE__->register_method({
 
             # we don't want to restore a container-provided FW conf in this case
             # since the user is lacking permission to configure the container's FW
-            $skip_fw_config_restore = 1;
+            $overwrite_only = 1;
 
             # error out if a user tries to change from unprivileged to privileged without required privileges
             # explicit change is checked here, implicit is checked down below or happening in root-only paths
@@ -483,19 +493,28 @@ __PACKAGE__->register_method({
         # check/activate default storage
         &$check_and_activate_storage($storage) if !defined($mp_param->{rootfs});
 
-        PVE::LXC::Config->update_pct_config($vmid, $conf, 0, $no_disk_param);
+        # applying network options can allocate addresses in the IPAM of SDN, so only check and
+        # queue the options here, the worker applies them
+        PVE::LXC::Config->queue_pct_config_changes($vmid, $conf, $no_disk_param, [], []);
 
         $conf->{unprivileged} = 1 if $unprivileged;
+        $conf->{meta} = PVE::LXC::Config->new_meta_info_string() if !$restore;
 
         my $emsg = $restore ? "unable to restore CT $vmid -" : "unable to create CT $vmid -";
 
-        # only overwrite a container that the checks above were done for
-        eval {
-            PVE::LXC::Config->create_and_lock_config($vmid, $force && $same_container_exists);
+        # Only overwrite a container that the checks above were done for. The permission to only
+        # overwrite a container does not cover creating it anew, should it be gone by now.
+        my $reservation = eval {
+            PVE::LXC::Config->create_and_lock_config(
+                $vmid,
+                $overwrite_only ? 'require' : $force && $same_container_exists,
+            );
         };
         die "$emsg $@" if $@;
 
-        my $destroy_config_on_error = !$same_container_exists;
+        my $destroy_config_on_error = !$reservation->{existed};
+        # set once the worker cleans up after a failure on its own
+        my $started = 0;
 
         my $code = sub {
             my $old_conf = PVE::LXC::Config->load_config($vmid);
@@ -503,8 +522,14 @@ __PACKAGE__->register_method({
             PVE::LXC::Config->check_protection($old_conf, "unable to restore CT $vmid")
                 if $restore;
             my $was_template;
+            # for the cleanup after a failure, a restore can replace the firewall config
+            my $old_firewall_config = PVE::GuestHelpers::get_firewall_config_raw($vmid);
+            my ($backup_uid, $pending_uid);
+            my $opened_archive;
 
             my $vollist = [];
+            my $old_volumes_left = [];
+            $started = 1;
             eval {
                 my $orig_mp_param; # only used if $restore
                 if ($restore) {
@@ -512,8 +537,19 @@ __PACKAGE__->register_method({
                     if ($archive ne '-') {
                         my $orig_conf;
                         print "recovering backed-up configuration from '$archive'\n";
-                        ($orig_conf, $orig_mp_param) =
+                        # for extracting the archive file that the config is from
+                        ($orig_conf, $orig_mp_param, $opened_archive) =
                             PVE::LXC::Create::recover_config($storage_cfg, $archive, $vmid);
+                        $backup_uid = (PVE::LXC::Config->get_identity($orig_conf) // {})->{uid};
+                        # Restoring over an existing container must not turn it into another
+                        # guest, so this check comes before the restore changes anything.
+                        $pending_uid = PVE::GuestIdentity::prepare_restore(
+                            'PVE::LXC::Config',
+                            $vmid,
+                            $reservation,
+                            $backup_uid,
+                            $allow_identity_mismatch,
+                        );
 
                         for my $opt (keys %$orig_conf) {
                             # early check before disks are created
@@ -541,11 +577,17 @@ __PACKAGE__->register_method({
 
                         # implicit privileged change, or creating a new privileged container is checked here
                         if (
-                            (!$same_container_exists || $old_conf->{unprivileged})
+                            (!$reservation->{existed} || $old_conf->{unprivileged})
                             && !$conf->{unprivileged}
                         ) {
                             $rpcenv->check($authuser, '/', ['Sys.Modify']);
                         }
+                    } elsif ($reservation->{previous} && !$allow_identity_mismatch) {
+                        # the uid of such a backup is only known once the container got overwritten
+                        my $uid = $reservation->{previous}->{uid};
+                        die "cannot verify the guest identity of a backup from standard input"
+                            . " before overwriting CT $vmid (uid '$uid') - use"
+                            . " 'allow-identity-mismatch' to overwrite the CT anyway\n";
                     }
                 }
                 if ($storage_only_mode) {
@@ -607,20 +649,21 @@ __PACKAGE__->register_method({
                     }
                 }
 
-                $vollist = PVE::LXC::create_disks($storage_cfg, $vmid, $mp_param, $conf);
+                PVE::LXC::create_disks($storage_cfg, $vmid, $mp_param, $conf, 0, $vollist);
 
-                # we always have the 'create' lock so check for more than 1 entry
-                if (scalar(keys %$old_conf) > 1) {
+                if ($reservation->{existed}) {
+                    my $replacement_conf = { lock => 'create' };
+                    PVE::GuestIdentity::set_pending_uid($replacement_conf, $pending_uid);
                     # destroy old container volumes
-                    PVE::LXC::destroy_lxc_container(
-                        $storage_cfg,
-                        $vmid,
-                        $old_conf,
-                        { lock => 'create' },
+                    $old_volumes_left = PVE::LXC::destroy_lxc_container(
+                        $storage_cfg, $vmid, $old_conf, $replacement_conf,
                     );
                 }
                 # up until here the old container is intact, besides its lock
                 $destroy_config_on_error = 1;
+
+                # registers addresses in the IPAM of SDN, so only once the old container is gone
+                PVE::LXC::Config->vmconfig_apply_pending($vmid, $conf, $storage_cfg);
 
                 eval {
                     my $rootdir = PVE::LXC::mount_all($vmid, $storage_cfg, $conf, 1);
@@ -645,6 +688,7 @@ __PACKAGE__->register_method({
                             $conf,
                             $ignore_unpack_errors,
                             $bwlimit,
+                            $opened_archive,
                         );
                     }
 
@@ -658,8 +702,31 @@ __PACKAGE__->register_method({
                             $conf,
                             !$is_root,
                             $unique,
-                            $skip_fw_config_restore,
+                            $overwrite_only,
                         );
+                        # the API parameters cannot carry 'meta', so it comes from the backup
+                        my $restored_uid = (PVE::LXC::Config->get_identity($conf) // {})->{uid};
+                        if ($archive eq '-') {
+                            $backup_uid = $restored_uid;
+                            # A mismatch only gets logged here, as a restore from standard input
+                            # over a container with an identity required the override already.
+                            $pending_uid = PVE::GuestIdentity::prepare_restore(
+                                'PVE::LXC::Config',
+                                $vmid,
+                                $reservation,
+                                $backup_uid,
+                                $allow_identity_mismatch,
+                            );
+                        } else {
+                            # the merge read the config of the backup again, it must have the uid
+                            # that was checked
+                            my ($checked, $restored) =
+                                map { $_ // 'none' } ($backup_uid, $restored_uid);
+                            if ($restored ne $checked) {
+                                die "backup changed during the restore: its uid '$restored'"
+                                    . " differs from uid '$checked' read before\n";
+                            }
+                        }
                         PVE::LXC::create_ifaces_ipams_ips($conf, $vmid) if $unique;
                         my $lxc_setup = PVE::LXC::Setup->new($conf, $rootdir);
                         $lxc_setup->post_restore_hook($password, $ssh_keys);
@@ -683,6 +750,8 @@ __PACKAGE__->register_method({
                 foreach my $mp (keys %$delayed_mp_param) {
                     $conf->{$mp} = $delayed_mp_param->{$mp};
                 }
+                # the template conversion writes the restored config, too
+                PVE::GuestIdentity::set_pending_uid($conf, $pending_uid);
                 # If the template flag was set, we try to convert again to template after restore
                 if ($was_template) {
                     print STDERR "Convert restored container to template...\n";
@@ -694,19 +763,38 @@ __PACKAGE__->register_method({
             if (my $err = $@) {
                 eval { PVE::LXC::delete_ifaces_ipams_ips($conf, $vmid) };
                 warn $@ if $@;
-                PVE::LXC::destroy_disks($storage_cfg, $vollist);
+                my @left = map { "volume '$_'" } (
+                    PVE::LXC::destroy_disks($storage_cfg, $vollist)->@*, $old_volumes_left->@*,
+                );
                 if ($destroy_config_on_error) {
                     # The firewall config goes first, before the VMID is freed. The config is
-                    # locked, so the CT cannot run unprotected.
-                    if (!$skip_fw_config_restore) { # Only if user has permission to change the fw
-                        eval { PVE::Firewall::remove_vmfw_conf($vmid) };
-                        warn $@ if $@;
+                    # locked, so the CT cannot run unprotected. If the restore destroyed the old
+                    # container and nothing of it is left, its firewall config gets removed like
+                    # its config. In all other cases, the previous firewall config is put back.
+                    my $firewall_config =
+                        $reservation->{existed} && !@left ? undef : $old_firewall_config;
+                    eval { PVE::GuestHelpers::set_firewall_config_raw($vmid, $firewall_config) };
+                    if (my $firewall_err = $@) {
+                        warn "unable to reset the firewall config - $firewall_err";
+                        push @left, 'the firewall config';
                     }
 
-                    eval { PVE::LXC::Config->destroy_config($vmid) };
-                    warn $@ if $@;
+                    if (@left) {
+                        # what is left keeps the VMID, so that no other guest gets it
+                        my $msg =
+                            "keeping CT $vmid locked, the cleanup left behind " . join(', ', @left);
+                        PVE::RESTEnvironment::log_warn($msg);
+                    } else {
+                        eval { PVE::LXC::Config->destroy_config($vmid) };
+                        warn $@ if $@;
+                    }
                 }
                 die "$emsg $err";
+            }
+            if ($restore) {
+                PVE::GuestIdentity::adopt_from_backup(
+                    'PVE::LXC::Config', $vmid, $unique ? undef : $backup_uid, $reservation,
+                );
             }
             PVE::AccessControl::add_vm_to_pool($vmid, $pool) if $pool;
         };
@@ -715,8 +803,13 @@ __PACKAGE__->register_method({
         my $realcmd = sub {
             eval { PVE::LXC::Config->lock_config($vmid, $code); };
             if (my $err = $@) {
-                # if we aborted before changing the container, we must remove the create lock
-                if (!$destroy_config_on_error) {
+                if (!$started && $destroy_config_on_error) {
+                    # for example as taking the config lock timed out, so the reservation of the
+                    # unused VMID is untouched
+                    eval { PVE::LXC::Config->remove_unused_reservation($vmid) };
+                    warn $@ if $@;
+                } elsif (!$destroy_config_on_error) {
+                    # if we aborted before changing the container, we must remove the create lock
                     PVE::LXC::Config->remove_lock($vmid, 'create');
                 }
                 die $err;
@@ -1450,6 +1543,7 @@ __PACKAGE__->register_method({
                 minimum => '0',
                 default => 'migrate limit from datacenter or storage config',
             },
+            'allow-new-uid' => get_standard_option('pve-guest-allow-new-uid'),
         },
     },
     returns => {
@@ -1637,6 +1731,8 @@ __PACKAGE__->register_method({
                                 },
                             },
                         },
+                        'guest-identity-unsupported' =>
+                            PVE::GuestIdentity::node_identity_unsupported_schema(),
                     },
                 },
                 description => "Not allowed nodes, keyed by node name, with the reasons.",
@@ -1690,6 +1786,9 @@ __PACKAGE__->register_method({
             $res->{'dependent-ha-resources'} = $dependent_ha_resource // [];
         }
 
+        my $needs_identity_support =
+            PVE::LXC::Config->migration_needs_identity_support($vmid, $vmconf, $res->{running});
+
         my $nodelist = PVE::Cluster::get_nodelist();
         for my $node ($nodelist->@*) {
             next if $node eq $localnode;
@@ -1698,6 +1797,14 @@ __PACKAGE__->register_method({
             if (my $blocking_ha_resources = $blocking_ha_resources_by_node->{$node}) {
                 $res->{'not-allowed-nodes'}->{$node}->{'blocking-ha-resources'} =
                     $blocking_ha_resources;
+            }
+
+            # the migration refuses nodes that would drop the identity the container has or gets
+            my $unsupported =
+                $needs_identity_support && PVE::GuestIdentity::node_identity_unsupported($node);
+            if ($unsupported) {
+                $res->{'not-allowed-nodes'}->{$node}->{'guest-identity-unsupported'} =
+                    $unsupported;
             }
 
             # if nothing came up, add it to the allowed nodes
@@ -1749,10 +1856,15 @@ __PACKAGE__->register_method({
         my $vmid = extract_param($param, 'vmid');
 
         # test if VM exists
-        PVE::LXC::Config->load_config($vmid);
+        my $conf = PVE::LXC::Config->load_config($vmid);
+        my $running = PVE::LXC::check_running($vmid);
+
+        # an older node drops the guest identity on its next write of the config
+        PVE::GuestIdentity::assert_node_supports_identity($target)
+            if PVE::LXC::Config->migration_needs_identity_support($vmid, $conf, $running);
 
         # try to detect errors early
-        if (PVE::LXC::check_running($vmid)) {
+        if ($running) {
             die "can't migrate running container without --online or --restart\n"
                 if !$param->{online} && !$param->{restart};
         }
@@ -1856,10 +1968,13 @@ __PACKAGE__->register_method({
         type => "object",
         properties => {
             hasFeature => { type => 'boolean' },
-            #nodes => {
-            #type => 'array',
-            #items => { type => 'string' },
-            #}
+            nodes => {
+                description => "Nodes that pass the guest identity check for a clone. The"
+                    . " storages of the container are not checked. Not set for 'snapshot'.",
+                type => 'array',
+                items => { type => 'string' },
+                optional => 1,
+            },
         },
     },
     code => sub {
@@ -1881,14 +1996,24 @@ __PACKAGE__->register_method({
             $conf = $snap;
         }
         my $storage_cfg = PVE::Storage::config();
-        #Maybe include later
-        #my $nodelist = PVE::LXC::shared_nodes($conf, $storage_cfg);
         my $hasFeature =
             PVE::LXC::Config->has_feature($feature, $conf, $storage_cfg, $snapname);
+        # the web interface polls the snapshot feature, which needs no target nodes
+        return { hasFeature => $hasFeature } if $feature eq 'snapshot';
+
+        # A clone to another node is refused if that node would drop the guest identity. Whether
+        # the storages of the container are available on a node is not checked.
+        my $nodename = PVE::INotify::nodename();
+        my $nodes = [];
+        for my $other (PVE::Cluster::get_nodelist()->@*) {
+            my $unsupported =
+                $other ne $nodename && PVE::GuestIdentity::node_identity_unsupported($other);
+            push $nodes->@*, $other if !$unsupported;
+        }
 
         return {
             hasFeature => $hasFeature,
-            #nodes => [ keys %$nodelist ],
+            nodes => $nodes,
         };
     },
 });
@@ -2069,6 +2194,8 @@ __PACKAGE__->register_method({
         undef $target if $target && ($target eq $localnode || $target eq 'localhost');
 
         PVE::Cluster::check_node_exists($target) if $target;
+        # an older node drops the guest identity on its next write of the config
+        PVE::GuestIdentity::assert_node_supports_identity($target) if $target;
 
         my $storecfg = PVE::Storage::config();
 
@@ -3257,10 +3384,10 @@ __PACKAGE__->register_method({
 
         PVE::Cluster::check_cfs_quorum();
 
-        my $socket_addr = "/run/pve/ct-$vmid.mtunnel";
+        my $socket_addr = PVE::LXC::mtunnel_socket($vmid);
 
         my $lock = 'create';
-        eval { PVE::LXC::Config->create_and_lock_config($vmid, 0, $lock); };
+        my $reservation = eval { PVE::LXC::Config->create_and_lock_config($vmid, 0, $lock) };
 
         raise_param_exc({ vmid => "unable to create empty CT config - $@" })
             if $@;
@@ -3290,6 +3417,7 @@ __PACKAGE__->register_method({
             };
 
             my $cmd_desc = {
+                identity => PVE::GuestIdentity::tunnel_identity_cmd_schema(),
                 config => {
                     conf => {
                         type => 'string',
@@ -3344,11 +3472,20 @@ __PACKAGE__->register_method({
                     # bump/bump for opt-in changes
                     return {
                         api => $PVE::LXC::Migrate::WS_TUNNEL_VERSION,
-                        age => 0,
+                        age => 1,
                     };
+                },
+                'identity' => sub {
+                    my ($params) = @_;
+
+                    return PVE::GuestIdentity::handle_tunnel_identity(
+                        'PVE::LXC::Config', $state, $reservation, $params,
+                    );
                 },
                 'config' => sub {
                     my ($params) = @_;
+
+                    PVE::GuestIdentity::log_tunnel_identity_not_sent($state, $reservation);
 
                     # parse and write out VM FW config if given
                     if (my $fw_conf = $params->{'firewall-config'}) {
@@ -3382,6 +3519,8 @@ __PACKAGE__->register_method({
 
                     my $unprivileged = delete $new_conf->{unprivileged};
                     my $arch = delete $new_conf->{arch};
+                    # read-only for the update below, the source's values are kept as they are
+                    my $meta = delete $new_conf->{meta};
 
                     # TODO handle properly?
                     delete $new_conf->{snapshots};
@@ -3416,6 +3555,7 @@ __PACKAGE__->register_method({
                             $state->{vmid}, $conf, 0, $new_conf, [], [],
                         );
                         raise_param_exc($errors) if scalar(keys %$errors);
+                        $conf->{meta} = $meta if defined($meta);
                         PVE::LXC::Config->write_config($state->{vmid}, $conf);
                         PVE::LXC::update_lxc_config($vmid, $conf);
                     };
@@ -3497,7 +3637,6 @@ __PACKAGE__->register_method({
             };
 
             $run_locked->(sub {
-                my $socket_addr = "/run/pve/ct-$state->{vmid}.mtunnel";
                 unlink $socket_addr;
 
                 $state->{socket} = IO::Socket::UNIX->new(
@@ -3520,7 +3659,7 @@ __PACKAGE__->register_method({
                 warn "Failed to accept tunnel connection - $@\n";
 
                 warn "Removing tunnel socket..\n";
-                unlink $state->{socket};
+                unlink $socket_addr;
 
                 warn "Removing temporary VM config..\n";
                 $run_locked->(sub {
@@ -3606,21 +3745,7 @@ __PACKAGE__->register_method({
                             # The volume of a transfer is only known once it got collected. One that
                             # still runs ends with the tunnel, so wait for that, and keep everything
                             # if it does not end or cannot be collected.
-                            my $deadline = time() + 60;
-                            while ($state->{disk_import} && time() < $deadline) {
-                                eval {
-                                    PVE::StorageTunnel::handle_query_disk_import($state, {});
-                                };
-                                if (my $err = $@) {
-                                    warn $err;
-                                    last;
-                                }
-                                # a query returns at once while a transfer that closed its output
-                                # has not exited yet
-                                usleep(100_000) if $state->{disk_import};
-                            }
-                            die "a volume transfer is still running\n" if $state->{disk_import};
-
+                            PVE::StorageTunnel::wait_for_disk_import($state);
                             $cleanup->();
                         });
                     };

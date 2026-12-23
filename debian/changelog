@@ -1,3 +1,140 @@
+pve-container (6.1.30+vlab1) trixie; urgency=medium
+
+  * Update to upstream 6.1.30 and retain the VLAB patches.
+
+ -- iBug <git@ibugone.com>  Wed, 23 Dec 2026 14:23:08 +0800
+
+pve-container (6.1.30) trixie; urgency=medium
+
+  * vzdump: put suspend mode content into extra subdir, to avoid interference
+    between container contents and vzdump metadata.
+
+  * host-managed dhcp: attach to container user namespace, making the behaviour
+    consistent with upstream LXC.
+
+  * restore: use new open_in_root/openat2 helper to read config files.
+
+ -- Proxmox Support Team <support@proxmox.com>  Wed, 16 Dec 2026 14:41:22 +0100
+
+pve-container (6.1.29) trixie; urgency=medium
+
+  * networking: don't apply container environment variables when attaching
+    only to a container's network namespace.
+
+  * setup: OS detection now resolves files such as `os-release` strictly
+    within the container's root file system. A template's `/etc` (or paths
+    inside) should now work correctly even as symlinks.
+
+ -- Proxmox Support Team <support@proxmox.com>  Fri, 27 Nov 2026 10:16:33 +0100
+
+pve-container (6.1.28) trixie; urgency=medium
+
+  * fix starting a container that has a network device without a MAC
+    address, for example after a manual edit of its config or the restore of
+    an older backup. Since pve-cluster 9.1.11, the start failed with
+    'Transport endpoint is not connected' in the pre-start hook.
+
+  * persist a generated MAC address for network devices without one when
+    starting a container, or when restoring a backup without 'unique'.
+    Before, every user of the config got another random address, for example
+    the lxc config and the SDN DHCP mapping. Starting such a container thus
+    changes its config once.
+
+  * migrate: in restart mode, keep the pending changes that stopping the
+    container applied. Before, the migration wrote them back as pending, so
+    a migration within the cluster applied them a second time on the target.
+    A replaced mount point with a new volume thus left that volume behind on
+    the source, without a reference. Also check the mount points that such a
+    change added, as the checks before the stop did not see them. For example,
+    refuse a local bind mount or a volume on a storage that the target node
+    cannot use.
+
+  * migrate: after a failed migration in restart mode, start the container
+    again with its current config. Before, starting it could put the migrate
+    lock back into the config, so the container ran locked until
+    'pct unlock'.
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 24 Nov 2026 22:34:16 +0100
+
+pve-container (6.1.27) trixie; urgency=medium
+
+  * api: migrate: only refuse a target node that would drop the guest
+    identity, one with pve-manager before 9.2.33, if the container has an
+    identity. Containers without one, which are common during a rolling
+    upgrade, can be migrated to such a node again, for example to put an
+    upgraded node into maintenance mode. A running container with pending
+    changes is still refused, as stopping it for the migration applies them
+    and assigns an identity. Bulk migration still refuses such a node for
+    all guests.
+
+ -- Proxmox Support Team <support@proxmox.com>  Tue, 24 Nov 2026 10:20:05 +0100
+
+pve-container (6.1.26) trixie; urgency=medium
+
+  * d/control: require pve-cluster 9.1.13, which ships the helper that backups
+    to a backup provider use to read the cluster ID. Requiring
+    libpve-cluster-perl 9.1.13 did not ensure that, so a partial upgrade could
+    break such backups.
+
+  * vzdump: backup provider: also pass the registration time of the container
+    as 'guest-rtime', if available. A container restored to an unused VMID can
+    keep its uid but gets a new registration time, so providers can tell such
+    registrations apart without parsing the container config.
+
+ -- Proxmox Support Team <support@proxmox.com>  Fri, 20 Nov 2026 12:55:56 +0100
+
+pve-container (6.1.25) trixie; urgency=medium
+
+  * fix #7846: give every container a guest identity: a random 'uid' and the
+    time the container was registered in the cluster. Backup software and other
+    tools can use it to recognize a container, also after its VMID got reused or
+    changed. Containers get the read-only 'meta' property for this, which VMs
+    already have, also with the creation time. New containers and clones get an
+    identity when they get created, existing containers with their next config
+    change.
+    - restore: a restore to an unused VMID adopts the uid of the backup if no
+      other guest in the cluster has it. Restoring a backup with another uid
+      over an existing container is refused unless the new
+      'allow-identity-mismatch' option is set. 'force' alone is not enough
+      anymore. A restore from standard input over a container with an identity
+      always needs the option.
+    - remote migration: the container keeps its uid in the target cluster. If
+      another guest there already has the uid, the migration is refused unless
+      the new 'allow-new-uid' option is set. The tunnel version got bumped, so a
+      migration to a cluster without guest identities is refused.
+    - migration and clone: refuse target nodes whose version would drop the
+      identity.
+    - api: return the uid in the status of a container.
+    - vzdump: pass the uid and the ID of the cluster to backup providers, as
+      'guest-uid' and 'cluster-id' in the info hash of the backup calls.
+
+  * post-stop hook: only change the config while holding the config lock. The
+    hook wrote back the config it had loaded before on every stop, so a config
+    change made at the same time, for example through 'pct set', could get lost
+    when a container shut down or rebooted from the inside. Pending changes are
+    now applied under the lock, by the hook or by the task that stops the
+    container.
+
+  * create, restore: fixes for failed operations:
+    - keep the firewall config of an unused VMID if a create or restore to it
+      fails. The cleanup removed it before, also one that was prepared by hand.
+    - keep the VMID with a locked config if the cleanup of a failed create or
+      restore could not remove all volumes or the firewall config. The leftovers
+      had no config referencing them before, and the next guest with that VMID
+      could take them over.
+    - release an unused VMID again if the worker of a create or restore did not
+      get to start, for example because of a lock timeout.
+    - do not create a container if the user may only overwrite an existing one
+      and that container got removed in the meantime.
+    - only apply network options, which can register addresses in the IPAM of
+      SDN, once the worker replaces the container. A restore that failed early
+      could remove the IPAM entries of the container it kept before.
+    - a restore from a backup file no longer fails if a prune job removes the
+      file in the meantime. Such a restore failed after it had already removed
+      the old container.
+
+ -- Proxmox Support Team <support@proxmox.com>  Thu, 19 Nov 2026 23:35:52 +0100
+
 pve-container (6.1.24+vlab2) trixie; urgency=medium
 
   * Skip log replay on all read-only Btrfs rootfs mount retries at startup.

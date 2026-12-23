@@ -5,7 +5,17 @@ use warnings;
 
 use Cwd qw();
 use Errno qw(ELOOP ENOTDIR EROFS ECONNREFUSED EEXIST);
-use Fcntl qw(O_RDONLY O_WRONLY O_NOFOLLOW O_DIRECTORY O_CREAT :mode);
+use Fcntl qw(
+    O_RDONLY
+    O_WRONLY
+    O_NOFOLLOW
+    O_DIRECTORY
+    O_CREAT
+    F_GETFD
+    F_SETFD
+    FD_CLOEXEC
+    :mode
+);
 use File::Basename;
 use File::Path;
 use File::Spec;
@@ -961,7 +971,7 @@ sub get_primary_ips {
     # return data from net0
 
     return undef if !defined($conf->{net0});
-    my $net = PVE::LXC::Config->parse_lxc_network($conf->{net0});
+    my $net = PVE::LXC::Config->parse_lxc_network($conf->{net0}, 1);
 
     my $ipv4 = $net->{ip};
     if ($ipv4) {
@@ -997,10 +1007,12 @@ sub delete_mountpoint_volume {
     }
 }
 
+# Returns the volumes of $conf that could not be removed.
 sub destroy_lxc_container {
     my ($storage_cfg, $vmid, $conf, $replacement_conf, $purge_unreferenced) = @_;
 
     my $volids = {};
+    my $left = [];
 
     if ($conf->{template}) {
         PVE::LXC::Config->foreach_volume_full(
@@ -1032,7 +1044,10 @@ sub destroy_lxc_container {
         $volids->{$volid} = 1;
 
         eval { delete_mountpoint_volume($storage_cfg, $vmid, $volid); };
-        PVE::RESTEnvironment::log_warn("failed to delete mountpoint volume $volid: $@") if $@;
+        if (my $err = $@) {
+            PVE::RESTEnvironment::log_warn("failed to delete mountpoint volume $volid: $err");
+            push $left->@*, $volid;
+        }
     };
     PVE::LXC::Config->foreach_volume_full($conf, { include_unused => 1 }, $remove_volume);
 
@@ -1061,6 +1076,8 @@ sub destroy_lxc_container {
     } else {
         PVE::LXC::Config->destroy_config($vmid);
     }
+
+    return $left;
 }
 
 sub vm_stop_cleanup {
@@ -1210,6 +1227,53 @@ sub update_net {
     update_ipconfig($vmid, $conf, $opt, $eth, $newnet, $rootdir);
 }
 
+my $NSENTER_OPT = {
+    ipc => '--ipc',
+    mnt => '--mount',
+    net => '--net',
+    pid => '--pid',
+    user => '--user',
+    uts => '--uts',
+};
+
+my $open_pidfd_namespaces = sub {
+    my ($vmid, $pidfd, $namespaces) = @_;
+
+    my (@ns_fhs, @ns_opts);
+    for my $ns ($namespaces->@*) {
+        my $opt = $NSENTER_OPT->{$ns} // die "unsupported namespace '$ns'\n";
+
+        # Do NOT pass O_NOFOLLOW: /proc/$pid/ns/* entries are procfs magic symlinks.
+        my $nsfh = PVE::Tools::openat(fileno($pidfd), "ns/$ns", O_RDONLY)
+            or die "failed to open '$ns' namespace of CT $vmid: $!\n";
+
+        my $flags = fcntl($nsfh, F_GETFD, 0)
+            or die "failed to get fd flags for '$ns' namespace of CT $vmid: $!\n";
+        fcntl($nsfh, F_SETFD, $flags & ~FD_CLOEXEC)
+            or die "failed to clear FD_CLOEXEC for '$ns' namespace of CT $vmid: $!\n";
+
+        push @ns_fhs, $nsfh;
+        push @ns_opts, "$opt=/proc/self/fd/" . fileno($nsfh);
+    }
+
+    return (\@ns_fhs, \@ns_opts);
+};
+
+# Run $cmd inside the given namespaces ('net', 'mnt', ...) of a running container, taking the
+# options of run_command.
+sub run_in_ct_namespaces {
+    my ($vmid, $namespaces, $cmd, %run_opts) = @_;
+
+    die "no namespaces given\n" if !$namespaces->@*;
+
+    my ($pid, $pidfd) = open_lxc_pid($vmid)
+        or die "failed to open pidfd of init process of CT $vmid\n";
+
+    my ($ns_fhs, $ns_opts) = $open_pidfd_namespaces->($vmid, $pidfd, $namespaces);
+
+    return run_command(['/usr/bin/nsenter', $ns_opts->@*, '--', $cmd->@*], %run_opts);
+}
+
 sub hotplug_net {
     my ($vmid, $conf, $opt, $newnet, $netid) = @_;
 
@@ -1228,9 +1292,7 @@ sub hotplug_net {
     PVE::Tools::run_command($cmd);
 
     # link up peer in container
-    $cmd =
-        ['lxc-attach', '-n', $vmid, '-s', 'NETWORK', '--', '/sbin/ip', 'link', 'set', $eth, 'up'];
-    PVE::Tools::run_command($cmd);
+    run_in_ct_namespaces($vmid, ['net'], ['/sbin/ip', 'link', 'set', $eth, 'up']);
 
     my $done = { type => 'veth' };
     foreach (qw(bridge tag firewall hwaddr name link_down)) {
@@ -1244,13 +1306,17 @@ sub hotplug_net {
 sub get_interfaces {
     my ($vmid) = @_;
 
-    my $pid = eval { find_lxc_pid($vmid); };
+    my ($ns_fhs, $ns_opts) = eval {
+        my ($pid, $pidfd) = open_lxc_pid($vmid)
+            or die "failed to open pidfd of init process of CT $vmid\n";
+        return $open_pidfd_namespaces->($vmid, $pidfd, ['net']);
+    };
     return if $@;
 
     my $output;
     # enters the network namespace of the container and executes 'ip a'
     run_command(
-        ['nsenter', '-t', $pid, '--net', '--', 'ip', '--json', 'a'],
+        ['/usr/bin/nsenter', $ns_opts->@*, '--', '/sbin/ip', '--json', 'a'],
         outfunc => sub { $output .= shift; },
     );
 
@@ -1284,35 +1350,37 @@ sub get_interfaces {
 }
 
 sub manage_dhclient {
-    my ($action, $vmid, $ipversion, $eth, $rootdir) = @_;
+    my ($action, $vmid, $ipversion, $eth, $rootdir, $rootuid) = @_;
 
-    File::Path::make_path("/var/lib/lxc/$vmid/hook") if $action eq 'start';
-    my $pidfile = "/var/lib/lxc/$vmid/hook/dhclient$ipversion-$eth.pid";
-    my $leasefile = "/var/lib/lxc/$vmid/hook/dhclient$ipversion-$eth.leases";
+    my $hookdir = "/var/lib/lxc/$vmid/hook";
+    File::Path::make_path($hookdir) if $action eq 'start';
+
+    my $pidfile = "$hookdir/dhclient$ipversion-$eth.pid";
+    my $leasefile = "$hookdir/dhclient$ipversion-$eth.leases";
     my $scriptfile = '/usr/share/lxc/hooks/dhclient-script';
-    PVE::Tools::run_command([
-        'lxc-attach',
-        '-n',
+
+    chown $rootuid, -1, $hookdir, $pidfile, $leasefile if $rootuid;
+    run_in_ct_namespaces(
         $vmid,
-        '-s',
-        'NETWORK|UTSNAME',
-        '--',
-        'aa-exec',
-        '-p',
-        'unconfined', # FIXME: use a profile that confines writes to /var/lib/lxc/$vmid and rootfs
-        '/sbin/dhclient',
-        $action eq 'start' ? '-1' : '-r',
-        "-$ipversion",
-        '-pf',
-        $pidfile,
-        '-lf',
-        $leasefile,
-        '-e',
-        "ROOTFS=$rootdir",
-        '-sf',
-        $scriptfile,
-        $eth,
-    ]);
+        ['net', 'uts', 'user'],
+        [
+            '/usr/bin/aa-exec',
+            '-p',
+            'unconfined', # FIXME: use a profile that confines writes to /var/lib/lxc/$vmid and rootfs
+            '/sbin/dhclient',
+            $action eq 'start' ? '-1' : '-r',
+            "-$ipversion",
+            '-pf',
+            $pidfile,
+            '-lf',
+            $leasefile,
+            '-e',
+            "ROOTFS=$rootdir",
+            '-sf',
+            $scriptfile,
+            $eth,
+        ],
+    );
 }
 
 sub kill_dhclients {
@@ -1341,13 +1409,7 @@ sub update_ipconfig {
     my $optdata = PVE::LXC::Config->parse_lxc_network($conf->{$opt});
     my $deleted = [];
     my $added = [];
-    my $nscmd = sub {
-        my $cmdargs = shift;
-        PVE::Tools::run_command(
-            ['lxc-attach', '-n', $vmid, '-s', 'NETWORK', '--', @_], %$cmdargs,
-        );
-    };
-    my $ipcmd = sub { &$nscmd({}, '/sbin/ip', @_) };
+    my $ipcmd = sub { run_in_ct_namespaces($vmid, ['net'], ['/sbin/ip', @_]) };
 
     my $change_ip_config = sub {
         my ($ipversion) = @_;
@@ -1369,12 +1431,13 @@ sub update_ipconfig {
 
         # step 1: add new IP, if this fails we cancel
         my $is_real_ip = ($newip && $newip !~ /^(?:auto|dhcp|manual)$/);
+        my ($id_map, $rootuid, $rootgid) = parse_id_maps($conf);
         if ($change_ip) {
             if ($newnet->{'host-managed'} && $newip && $newip eq 'dhcp') {
-                manage_dhclient('start', $vmid, $ipversion, $eth, $rootdir);
+                manage_dhclient('start', $vmid, $ipversion, $eth, $rootdir, $rootuid);
             }
             if ($optdata->{'host-managed'} && $oldip && $oldip eq 'dhcp') {
-                manage_dhclient('stop', $vmid, $ipversion, $eth, $rootdir);
+                manage_dhclient('stop', $vmid, $ipversion, $eth, $rootdir, $rootuid);
             }
 
             if ($is_real_ip) {
@@ -1385,7 +1448,7 @@ sub update_ipconfig {
                 }
             }
         } elsif ($optdata->{'host-managed'} && !$newnet->{'host-managed'}) {
-            manage_dhclient('stop', $vmid, $ipversion, $eth, $rootdir);
+            manage_dhclient('stop', $vmid, $ipversion, $eth, $rootdir, $rootuid);
         }
 
         # step 2: replace gateway
@@ -1434,19 +1497,28 @@ sub update_ipconfig {
             my $promote = 0;
             eval {
                 if ($ipversion == 4) {
-                    &$nscmd(
-                        { outfunc => sub { $promote = int(shift) } },
-                        'cat',
-                        "/proc/sys/net/ipv4/conf/$eth/promote_secondaries",
+                    run_in_ct_namespaces(
+                        $vmid,
+                        ['net'],
+                        ['/bin/cat', "/proc/sys/net/ipv4/conf/$eth/promote_secondaries"],
+                        outfunc => sub { $promote = int(shift) },
                     );
-                    &$nscmd({}, 'sysctl', "net.ipv4.conf.$eth.promote_secondaries=1");
+                    run_in_ct_namespaces(
+                        $vmid,
+                        ['net'],
+                        ['/sbin/sysctl', "net.ipv4.conf.$eth.promote_secondaries=1"],
+                    );
                 }
                 &$ipcmd($family_opt, 'addr', 'del', $oldip, 'dev', $eth);
             };
             warn $@ if $@; # no need to die here
 
             if ($ipversion == 4) {
-                &$nscmd({}, 'sysctl', "net.ipv4.conf.$eth.promote_secondaries=$promote");
+                run_in_ct_namespaces(
+                    $vmid,
+                    ['net'],
+                    ['/sbin/sysctl', "net.ipv4.conf.$eth.promote_secondaries=$promote"],
+                );
             }
         }
 
@@ -2660,17 +2732,26 @@ sub format_disk {
     }
 }
 
+# Frees the volumes in $vollist and returns the ones that could not be freed.
 sub destroy_disks {
     my ($storecfg, $vollist) = @_;
 
+    my $left = [];
     foreach my $volid (@$vollist) {
         eval { PVE::Storage::vdisk_free($storecfg, $volid); };
-        warn $@ if $@;
+        if (my $err = $@) {
+            warn $err;
+            push $left->@*, $volid;
+        }
     }
+
+    return $left;
 }
 
+# If the array $allocated is given, a volume that got allocated before a failure is added to it and
+# not freed, so that the caller frees it.
 sub alloc_disk {
-    my ($storecfg, $vmid, $storage, $size_kb, $root_uid, $root_gid) = @_;
+    my ($storecfg, $vmid, $storage, $size_kb, $root_uid, $root_gid, $allocated) = @_;
 
     my $needs_chown = 0;
     my $volid;
@@ -2705,7 +2786,9 @@ sub alloc_disk {
     };
     if (my $err = $@) {
         # in case formatting got interrupted:
-        if (defined($volid)) {
+        if (defined($volid) && $allocated) {
+            push $allocated->@*, $volid;
+        } elsif (defined($volid)) {
             eval { PVE::Storage::vdisk_free($storecfg, $volid); };
             warn $@ if $@;
         }
@@ -2715,10 +2798,12 @@ sub alloc_disk {
     return ($volid, $needs_chown);
 }
 
+# Allocates the new volumes in $settings and returns them. If the array $allocated is given, they get
+# added to it as soon as they exist, and freeing them after a failure is left to the caller.
 sub create_disks {
-    my ($storecfg, $vmid, $settings, $conf, $pending) = @_;
+    my ($storecfg, $vmid, $settings, $conf, $pending, $allocated) = @_;
 
-    my $vollist = [];
+    my $vollist = $allocated // [];
 
     eval {
         my (undef, $root_uid, $root_gid) = PVE::LXC::parse_id_maps($conf);
@@ -2740,12 +2825,20 @@ sub create_disks {
                     my $size_kb = int(${size_gb} * 1024) * 1024;
 
                     my $needs_chown = 0;
-                    ($volid, $needs_chown) =
-                        alloc_disk($storecfg, $vmid, $storage, $size_kb, $root_uid, $root_gid);
+                    ($volid, $needs_chown) = alloc_disk(
+                        $storecfg,
+                        $vmid,
+                        $storage,
+                        $size_kb,
+                        $root_uid,
+                        $root_gid,
+                        $allocated,
+                    );
                     push @$chown_vollist, $volid if $needs_chown;
                     push @$vollist, $volid;
                     $mountpoint->{volume} = $volid;
                     $mountpoint->{size} = $size_kb * 1024;
+
                     if ($pending) {
                         $conf->{pending}->{$ms} =
                             PVE::LXC::Config->print_ct_mountpoint($mountpoint, $ms eq 'rootfs');
@@ -2770,7 +2863,7 @@ sub create_disks {
     };
     # free allocated images on error
     if (my $err = $@) {
-        destroy_disks($storecfg, $vollist);
+        destroy_disks($storecfg, $vollist) if !$allocated;
         die $err;
     }
     return $vollist;
@@ -3224,10 +3317,16 @@ sub vm_start {
         $conf = PVE::LXC::Config->load_config($vmid); # update/reload
     }
 
+    # without a persisted MAC address, every user of the config would see a different random one
+    if (PVE::LXC::Config->add_missing_hwaddrs($conf)) {
+        PVE::LXC::Config->write_config($vmid, $conf);
+    }
+
     update_lxc_config($vmid, $conf);
 
+    my $rootuid;
     eval {
-        my ($id_map, undef, undef) = PVE::LXC::parse_id_maps($conf);
+        (my $id_map, $rootuid, undef) = PVE::LXC::parse_id_maps($conf);
         PVE::LXC::validate_id_maps($id_map);
     };
     warn "lxc.idmap: $@" if $@;
@@ -3288,16 +3387,33 @@ sub vm_start {
     my $rootdir = "/proc/$pid/root";
 
     for my $eth (@managed_dhcpv4_interfaces) {
-        eval { manage_dhclient('start', $vmid, 4, $eth, $rootdir) };
+        eval { manage_dhclient('start', $vmid, 4, $eth, $rootdir, $rootuid) };
         PVE::RESTEnvironment::log_warn("DHCP failed - $@") if $@;
     }
 
     for my $eth (@managed_dhcpv6_interfaces) {
-        eval { manage_dhclient('start', $vmid, 6, $eth, $rootdir) };
+        eval { manage_dhclient('start', $vmid, 6, $eth, $rootdir, $rootuid) };
         PVE::RESTEnvironment::log_warn("DHCP failed - $@") if $@;
     }
 
     return;
+}
+
+# Applies the pending changes of the stopped container $vmid, writes its lxc config and returns
+# its config afterwards. The caller must hold the config lock, which also updates the file cache.
+sub apply_pending_after_stop {
+    my ($vmid) = @_;
+
+    my $conf = PVE::LXC::Config->load_config($vmid);
+
+    if (scalar(keys $conf->{pending}->%*)) {
+        my $storage_cfg = PVE::Storage::config();
+        PVE::LXC::Config->vmconfig_apply_pending($vmid, $conf, $storage_cfg);
+        PVE::LXC::Config->write_config($vmid, $conf);
+    }
+    update_lxc_config($vmid, $conf);
+
+    return $conf;
 }
 
 # Helper to stop a container completely and make sure it has stopped completely.
@@ -3352,13 +3468,20 @@ sub vm_stop {
         my $poll = IO::Poll->new();
         $poll->mask($sock => POLLIN | POLLHUP); # watch for input and EOF events
         $poll->poll($shutdown_timeout); # IO::Poll timeout is in seconds
-        return if ($poll->events($sock) & POLLHUP);
+        die "container did not stop\n" if !($poll->events($sock) & POLLHUP);
     } else {
         my $result = <$sock>;
-        return if !defined $result; # monitor is gone and the ct has stopped.
+        # without a result, the monitor is gone and the container has stopped
+        die "container did not stop\n" if defined($result);
     }
 
-    die "container did not stop\n";
+    # The post-stop hook left the pending changes alone if the caller holds the config lock.
+    eval {
+        PVE::LXC::Config->lock_config($vmid, sub { apply_pending_after_stop($vmid) });
+    };
+    warn "unable to apply the pending changes of CT $vmid - $@" if $@;
+
+    return;
 }
 
 sub vm_reboot {
@@ -3572,6 +3695,13 @@ sub delete_ifaces_ipams_ips {
         };
         warn $@ if $@;
     }
+}
+
+# Returns the path of the socket of the migration tunnel endpoint for $vmid.
+sub mtunnel_socket {
+    my ($vmid) = @_;
+
+    return "/run/pve/ct-$vmid.mtunnel";
 }
 
 1;

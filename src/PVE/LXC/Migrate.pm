@@ -7,6 +7,7 @@ use File::Basename;
 use File::Copy; # fixme: remove
 
 use PVE::Cluster;
+use PVE::GuestIdentity;
 use PVE::GuestID;
 use PVE::INotify;
 use PVE::JSONSchema;
@@ -27,7 +28,8 @@ use PVE::AbstractMigrate;
 use base qw(PVE::AbstractMigrate);
 
 # compared against remote end's minimum version
-our $WS_TUNNEL_VERSION = 2;
+# 3: the 'identity' command, and 'meta' with the guest identity in the config
+our $WS_TUNNEL_VERSION = 3;
 
 sub fork_tunnel {
     my ($self, $ssh_forward_info) = @_;
@@ -47,27 +49,13 @@ sub lock_vm {
     return PVE::LXC::Config->lock_config($vmid, $code, @param);
 }
 
-sub prepare {
-    my ($self, $vmid) = @_;
+# Checks that the mount points of $conf can be migrated and that the target node can use their
+# storages, and returns the storages that the volumes get on the target.
+my $check_mountpoints = sub {
+    my ($self, $conf, $running) = @_;
 
-    my $online = $self->{opts}->{online};
     my $restart = $self->{opts}->{restart};
     my $remote = $self->{opts}->{remote};
-
-    $self->{storecfg} = PVE::Storage::config();
-
-    # test if CT exists
-    my $conf = $self->{vmconf} = PVE::LXC::Config->load_config($vmid);
-
-    PVE::LXC::Config->check_lock($conf);
-
-    my $running = 0;
-    if (PVE::LXC::check_running($vmid)) {
-        die "lxc live migration is currently not implemented\n" if $online;
-        die "running container can only be migrated in restart mode" if !$restart;
-        $running = 1;
-    }
-    $self->{was_running} = $running;
 
     my $storages = {};
     PVE::LXC::Config->foreach_volume_full(
@@ -125,6 +113,39 @@ sub prepare {
         },
     );
 
+    return $storages;
+};
+
+sub prepare {
+    my ($self, $vmid) = @_;
+
+    my $online = $self->{opts}->{online};
+    my $restart = $self->{opts}->{restart};
+    my $remote = $self->{opts}->{remote};
+
+    $self->{storecfg} = PVE::Storage::config();
+
+    # test if CT exists
+    my $conf = $self->{vmconf} = PVE::LXC::Config->load_config($vmid);
+
+    PVE::LXC::Config->check_lock($conf);
+
+    my $running = 0;
+    if (PVE::LXC::check_running($vmid)) {
+        die "lxc live migration is currently not implemented\n" if $online;
+        die "running container can only be migrated in restart mode" if !$restart;
+        $running = 1;
+    }
+    $self->{was_running} = $running;
+
+    # The API checked the target before the lock was taken, and the container may have gotten an
+    # identity since then.
+    if (!$remote && PVE::LXC::Config->migration_needs_identity_support($vmid, $conf, $running)) {
+        PVE::GuestIdentity::assert_node_supports_identity($self->{node});
+    }
+
+    my $storages = $check_mountpoints->($self, $conf, $running);
+
     # todo: test if VM uses local resources
 
     if ($remote) {
@@ -167,6 +188,11 @@ sub prepare {
         $err = "Remote tunnel endpoint too old, upgrade required\n"
             if $WS_TUNNEL_VERSION > $tunnel->{version};
 
+        if (!$err) {
+            eval { $self->adopt_identity_on_target('PVE::LXC::Config', $tunnel) };
+            $err = $@;
+        }
+
         if ($err) {
             # the target already reserved the VMID with a locked config
             eval { PVE::Tunnel::finish_tunnel($tunnel, 1); };
@@ -186,7 +212,11 @@ sub prepare {
 
         $self->log('info', "shutdown CT $vmid\n");
 
-        eval { PVE::LXC::vm_stop($vmid, 0, $timeout) };
+        eval {
+            PVE::LXC::vm_stop($vmid, 0, $timeout);
+            # stopping applied the pending changes and wrote the config
+            $self->{vmconf} = PVE::LXC::Config->load_config($vmid);
+        };
         if (my $err = $@) {
             # the target of a remote migration already reserved the VMID with a locked config
             if (my $tunnel = delete $self->{tunnel}) {
@@ -215,6 +245,10 @@ sub phase1 {
     my $conf = $self->{vmconf};
     $conf->{lock} = 'migrate';
     PVE::LXC::Config->write_config($vmid, $conf);
+
+    # prepare checked the config from before stopping the container, which can apply pending
+    # mount points
+    $check_mountpoints->($self, $conf, 0) if $self->{opts}->{restart} && $self->{was_running};
 
     if ($self->{running}) {
         $self->log('info', "container is running - using online migration");
@@ -557,7 +591,8 @@ sub final_cleanup {
         if ($self->{opts}->{restart} && $self->{was_running}) {
             $self->log('info', "start container on source node");
             my $skiplock = 1;
-            PVE::LXC::vm_start($vmid, $self->{vmconf}, $skiplock);
+            # the config loaded for the migration still has the migrate lock removed above
+            PVE::LXC::vm_start($vmid, PVE::LXC::Config->load_config($vmid), $skiplock);
         }
     } elsif ($self->{opts}->{remote}) {
         eval { PVE::Tunnel::write_tunnel($self->{tunnel}, 10, 'unlock') };

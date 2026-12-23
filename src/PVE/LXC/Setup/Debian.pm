@@ -21,7 +21,7 @@ use constant {
 sub new {
     my ($class, $conf, $rootdir, $os_release, $log_warn) = @_;
 
-    my $version = PVE::Tools::file_read_firstline("$rootdir/etc/debian_version");
+    my $version = $class->ct_file_read_firstline_in_root($rootdir, '/etc/debian_version');
 
     die "unable to read version info\n" if !defined($version);
 
@@ -254,7 +254,7 @@ sub setup_network {
     foreach my $k (keys %$conf) {
         next if $k !~ m/^net(\d+)$/;
         my $ind = $1;
-        my $d = PVE::LXC::Config->parse_lxc_network($conf->{$k});
+        my $d = PVE::LXC::Config->parse_lxc_network($conf->{$k}, 1);
         if ($d->{name}) {
             my $net = {};
             my $cidr;

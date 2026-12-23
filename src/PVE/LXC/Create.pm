@@ -9,20 +9,24 @@ use File::Path qw(make_path);
 use Fcntl;
 use List::Util qw(any);
 
+use PVE::File;
 use PVE::RPCEnvironment;
 use PVE::RESTEnvironment qw(log_warn);
 use PVE::Storage::PBSPlugin;
 use PVE::Storage::Plugin;
 use PVE::Storage;
 use PVE::DataCenterConfig;
+use PVE::GuestHelpers;
 use PVE::LXC;
 use PVE::LXC::Setup;
 use PVE::VZDump::ConvertOVZ;
 use PVE::Tools;
+use PVE::Tools qw(RESOLVE_IN_ROOT);
 use POSIX;
 
+# $opened is what recover_config returned for the archive file $archive, if anything.
 sub restore_archive {
-    my ($storage_cfg, $archive, $rootdir, $conf, $no_unpack_error, $bwlimit) = @_;
+    my ($storage_cfg, $archive, $rootdir, $conf, $no_unpack_error, $bwlimit, $opened) = @_;
 
     my ($storeid, $volname) = PVE::Storage::parse_volume_id($archive, 1);
     if (defined($storeid)) {
@@ -46,8 +50,14 @@ sub restore_archive {
         }
     }
 
-    $archive = PVE::Storage::abs_filesystem_path($storage_cfg, $archive) if $archive ne '-';
-    restore_tar_archive($archive, $rootdir, $conf, $no_unpack_error, $bwlimit);
+    my $archive_fh;
+    if ($opened) {
+        # the file can be gone or another one by now, so do not look up the path again
+        ($archive, $archive_fh) = $opened->@{qw(path fh)};
+    } elsif ($archive ne '-') {
+        $archive = PVE::Storage::abs_filesystem_path($storage_cfg, $archive);
+    }
+    restore_tar_archive($archive, $rootdir, $conf, $no_unpack_error, $bwlimit, 0, $archive_fh);
 }
 
 sub restore_proxmox_backup_archive {
@@ -192,19 +202,22 @@ my sub restore_tar_archive_command {
     return $cmd;
 }
 
+# Extracts $archive, through the handle $opened_fh of it if given.
 sub restore_tar_archive {
-    my ($archive, $rootdir, $conf, $no_unpack_error, $bwlimit, $untrusted) = @_;
+    my ($archive, $rootdir, $conf, $no_unpack_error, $bwlimit, $untrusted, $opened_fh) = @_;
 
     my $archive_fh;
+    my $flags;
     my $tar_input = '<&STDIN';
     my $compression_opt;
     if ($archive ne '-') {
         # GNU tar refuses to autodetect this... *sigh*
         $compression_opt = tar_compression_option($archive);
-        sysopen($archive_fh, $archive, O_RDONLY)
-            or die "failed to open '$archive': $!\n";
-        my $flags = $archive_fh->fcntl(Fcntl::F_GETFD(), 0);
-        $archive_fh->fcntl(Fcntl::F_SETFD(), $flags & ~(Fcntl::FD_CLOEXEC()));
+        $archive_fh = $opened_fh;
+        if (!$archive_fh) {
+            sysopen($archive_fh, $archive, O_RDONLY)
+                or die "failed to open '$archive': $!\n";
+        }
         $tar_input = '<&' . fileno($archive_fh);
     }
 
@@ -220,9 +233,21 @@ sub restore_tar_archive {
     } else {
         print "extracting archive '$archive'\n";
     }
+    if (defined($archive_fh)) {
+        # only after building the command, so that cleanup after a failure does not inherit it
+        $flags = $archive_fh->fcntl(Fcntl::F_GETFD(), 0);
+        $archive_fh->fcntl(Fcntl::F_SETFD(), $flags & ~(Fcntl::FD_CLOEXEC()));
+    }
     eval { PVE::Tools::run_command($cmd, input => $tar_input); };
     my $err = $@;
-    close($archive_fh) if defined $archive_fh;
+    if (defined($archive_fh)) {
+        if ($opened_fh) {
+            # only tar may inherit the handle, also if it could not be started
+            $archive_fh->fcntl(Fcntl::F_SETFD(), $flags);
+        } else {
+            close($archive_fh);
+        }
+    }
     die $err if $err && !$no_unpack_error;
 }
 
@@ -284,6 +309,9 @@ sub restore_external_archive {
 
 }
 
+# For an archive file, the third return value has the handle 'fh' of the file and the 'path' that it
+# was opened with. Passed to restore_archive, it extracts the data that the config belongs to, even
+# if the path names another file or none by then.
 sub recover_config {
     my ($storage_cfg, $volid, $vmid) = @_;
 
@@ -298,7 +326,11 @@ sub recover_config {
     }
 
     my $archive = PVE::Storage::abs_filesystem_path($storage_cfg, $volid);
-    recover_config_from_tar($archive, $vmid);
+    sysopen(my $fh, $archive, O_RDONLY) or die "failed to open '$archive': $!\n";
+    # this path opens the file of the handle again, also for child processes
+    my ($conf, $mp_param) = recover_config_from_tar("/proc/$$/fd/" . fileno($fh), $vmid);
+
+    return wantarray ? ($conf, $mp_param, { fh => $fh, path => $archive }) : $conf;
 }
 
 sub recover_config_from_proxmox_backup {
@@ -397,6 +429,22 @@ sub recover_config_from_external_backup {
     return wantarray ? ($conf, $mp_param) : $conf;
 }
 
+# Makes the firewall config of a backup, which $get_raw returns, the one of CT $vmid. With $skip_fw,
+# for a user without the permission to change the firewall config, it only warns.
+my sub restore_firewall_config {
+    my ($vmid, $skip_fw, $get_raw) = @_;
+
+    if ($skip_fw) {
+        warn "ignoring firewall config from backup archive, lacking API permission to modify"
+            . " firewall.\n";
+        warn "old firewall configuration of CT $vmid left in place!\n"
+            if defined(PVE::GuestHelpers::get_firewall_config_raw($vmid));
+        return;
+    }
+
+    PVE::GuestHelpers::set_firewall_config_raw($vmid, $get_raw->());
+}
+
 sub restore_configuration {
     my ($vmid, $storage_cfg, $archive, $rootdir, $conf, $restricted, $unique, $skip_fw) = @_;
 
@@ -458,21 +506,19 @@ sub restore_configuration_from_proxmox_backup {
     my $has_fw_conf = grep { $_->{filename} eq 'fw.conf.blob' } @$list;
 
     if ($has_fw_conf) {
-        my $pve_firewall_dir = '/etc/pve/firewall';
-        my $pct_fwcfg_target = "${pve_firewall_dir}/${vmid}.fw";
-        if ($skip_fw) {
-            warn
-                "ignoring firewall config from backup archive's 'fw.conf', lacking API permission to modify firewall.\n";
-            warn "old firewall configuration in '$pct_fwcfg_target' left in place!\n"
-                if -e $pct_fwcfg_target;
-        } else {
-            mkdir $pve_firewall_dir; # make sure the directory exists
-            unlink $pct_fwcfg_target;
-
-            my $cmd = "restore";
-            my $param = [$name, "fw.conf", $pct_fwcfg_target];
-            PVE::Storage::PBSPlugin::run_raw_client_cmd($scfg, $storeid, $cmd, $param);
-        }
+        my $get_raw = sub {
+            # through a file, as reading the output line by line would not keep it byte for byte
+            open(my $fh, '+>', undef) or die "unable to create a temporary file - $!\n";
+            my %opts = (output => '>&' . fileno($fh));
+            my $param = [$name, "fw.conf", "-"];
+            PVE::Storage::PBSPlugin::run_raw_client_cmd(
+                $scfg, $storeid, "restore", $param, %opts,
+            );
+            seek($fh, 0, 0) or die "unable to read the firewall config of the backup - $!\n";
+            local $/ = undef;
+            return <$fh>;
+        };
+        restore_firewall_config($vmid, $skip_fw, $get_raw);
     }
 }
 
@@ -501,19 +547,8 @@ sub restore_configuration_from_external_backup {
 
     my $firewall_config = $backup_provider->archive_get_firewall_config($volname);
 
-    if ($firewall_config) {
-        my $pve_firewall_dir = '/etc/pve/firewall';
-        my $pct_fwcfg_target = "${pve_firewall_dir}/${vmid}.fw";
-        if ($skip_fw) {
-            warn
-                "ignoring firewall config from backup archive, lacking API permission to modify firewall.\n";
-            warn "old firewall configuration in '$pct_fwcfg_target' left in place!\n"
-                if -e $pct_fwcfg_target;
-        } else {
-            mkdir $pve_firewall_dir; # make sure the directory exists
-            PVE::Tools::file_set_contents($pct_fwcfg_target, $firewall_config);
-        }
-    }
+    restore_firewall_config($vmid, $skip_fw, sub { return $firewall_config })
+        if $firewall_config;
 
     return;
 }
@@ -574,6 +609,9 @@ sub sanitize_and_merge_config {
         }
         $conf->{$key} = $oldconf->{$key} if !defined($conf->{$key});
     }
+
+    # a backup can have network devices without a MAC address
+    PVE::LXC::Config->add_missing_hwaddrs($conf);
 }
 
 sub restore_configuration_from_etc_vzdump {
@@ -581,37 +619,65 @@ sub restore_configuration_from_etc_vzdump {
 
     # restore: try to extract configuration from archive
 
-    my $pct_cfg_fn = "$rootdir/etc/vzdump/pct.conf";
-    my $pct_fwcfg_fn = "$rootdir/etc/vzdump/pct.fw";
-    my $ovz_cfg_fn = "$rootdir/etc/vzdump/vps.conf";
-    if (-f $pct_cfg_fn) {
-        my $raw = PVE::Tools::file_get_contents($pct_cfg_fn);
+    my $max_size = 16 * 1024 * 1024;
+
+    my $pct_cfg_fn = "pct.conf";
+    my $pct_fwcfg_fn = "pct.fw";
+    my $ovz_cfg_fn = "vps.conf";
+
+    my $etc_vzdump_dir = "$rootdir/etc/vzdump"; # for errors
+
+    my $etc_vzdump_fd =
+        PVE::Tools::open_in_root($rootdir, "/etc/vzdump", O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK);
+
+    # We call `openat2` relative to the container's `/etc/vzdump` from here on out.
+    # - The files should not be symlinks anyway, so nothing should try to point
+    #   into different directories, even *valid* ones.
+    # - Backups where this fails are most likely no proper PVE backups anyway.
+    #
+    # O_NONBLOCK is passed to guard against FIFOs inside the directory.
+
+    my sub open_vzdump_file {
+        my ($file) = @_;
+        return PVE::Tools::openat2(
+            fileno($etc_vzdump_fd),
+            $file,
+            O_RDONLY | O_NOFOLLOW | O_NONBLOCK,
+            0,
+            RESOLVE_IN_ROOT,
+        );
+    }
+
+    my $err;
+    my $fh = eval { open_vzdump_file($pct_cfg_fn) };
+    if ($fh) {
+        my $raw = PVE::File::safe_read_from($fh, $max_size, 0, "$etc_vzdump_dir/$pct_cfg_fn");
         my $oldconf = PVE::LXC::Config::parse_pct_config("/lxc/$vmid.conf", $raw);
 
         sanitize_and_merge_config($conf, $oldconf, $restricted, $unique);
 
-        unlink($pct_cfg_fn);
+        PVE::Tools::unlinkat(fileno($etc_vzdump_fd), $pct_cfg_fn, 0);
 
         # note: this file is possibly from the container itself in backups
         # created prior to pve-container 2.0-40 (PVE 5.x) / 3.0-5 (PVE 6.x)
         # only copy non-empty, non-symlink files, and only if the user is
         # allowed to modify the firewall config anyways
-        if (-f $pct_fwcfg_fn && !-l $pct_fwcfg_fn && -s $pct_fwcfg_fn) {
-            my $pve_firewall_dir = '/etc/pve/firewall';
-            my $pct_fwcfg_target = "${pve_firewall_dir}/${vmid}.fw";
-            if ($skip_fw) {
-                warn
-                    "ignoring firewall config from backup archive's '$pct_fwcfg_fn', lacking API permission to modify firewall.\n";
-                warn "old firewall configuration in '$pct_fwcfg_target' left in place!\n"
-                    if -e $pct_fwcfg_target;
-            } else {
-                mkdir $pve_firewall_dir; # make sure the directory exists
-                PVE::Tools::file_copy($pct_fwcfg_fn, $pct_fwcfg_target);
-            }
-            unlink $pct_fwcfg_fn;
-        }
+        my $fw_fh = eval { open_vzdump_file($pct_fwcfg_fn) };
+        if ($fw_fh) {
+            my $fwcfg_raw =
+                PVE::File::safe_read_from($fw_fh, $max_size, 0, "$etc_vzdump_dir/$pct_fwcfg_fn");
 
-    } elsif (-f $ovz_cfg_fn) {
+            if ($fwcfg_raw && length($fwcfg_raw)) {
+                my $get_raw = sub { return $fwcfg_raw; };
+                restore_firewall_config($vmid, $skip_fw, $get_raw);
+                PVE::Tools::unlinkat(fileno($etc_vzdump_fd), $pct_fwcfg_fn, 0);
+            }
+        }
+        return;
+    }
+
+    $fh = eval { open_vzdump_file($ovz_cfg_fn) };
+    if ($fh) {
         print "###########################################################\n";
         print "Converting OpenVZ configuration to LXC.\n";
         print "Please check the configuration and reconfigure the network.\n";
@@ -619,18 +685,19 @@ sub restore_configuration_from_etc_vzdump {
 
         my $lxc_setup = PVE::LXC::Setup->new($conf, $rootdir); # detect OS
         $conf->{ostype} = $lxc_setup->{conf}->{ostype};
-        my $raw = PVE::Tools::file_get_contents($ovz_cfg_fn);
+        my $raw = PVE::File::safe_read_from($fh, $max_size, 0, "$etc_vzdump_dir/$ovz_cfg_fn");
         my $oldconf = PVE::VZDump::ConvertOVZ::convert_ovz($raw);
         foreach my $key (keys %$oldconf) {
             $conf->{$key} = $oldconf->{$key} if !defined($conf->{$key});
         }
-        unlink($ovz_cfg_fn);
+        PVE::Tools::unlinkat(fileno($etc_vzdump_fd), $ovz_cfg_fn, 0);
 
-    } else {
-        print "###########################################################\n";
-        print "Backup archive does not contain any configuration\n";
-        print "###########################################################\n";
+        return;
     }
+
+    print "###########################################################\n";
+    print "Backup archive does not contain any configuration\n";
+    print "###########################################################\n";
 }
 
 sub archive_is_oci_format {
